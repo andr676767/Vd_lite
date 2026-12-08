@@ -1,0 +1,615 @@
+--[[ VD HUB LITE - Violence District (Delta Mobile)
+  Interface simples: 1 janela + botao flutuante "VD".
+  NAO TESTADO NO JOGO. Nomes do jogo detectados por palavras-chave (tabelas W_*).
+  Se a interface nao aparecer, olhe o console: erros saem como [VD].
+]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local VIM = game:GetService("VirtualInputManager")
+local Lighting = game:GetService("Lighting")
+local StarterGui = game:GetService("StarterGui")
+local WS = workspace
+local lp = Players.LocalPlayer
+
+local env = (getgenv and getgenv()) or _G
+if env.VDLiteCleanup then pcall(env.VDLiteCleanup) end
+
+local function notify(txt)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", { Title = "VD Lite", Text = txt, Duration = 4 })
+    end)
+end
+
+-- =====================================================================
+-- CONFIG
+-- =====================================================================
+local cfg = {
+    parry = false, parry_key = "Q", parry_dist = 10,
+    pallet = false, pallet_key = "E", pallet_dist = 12,
+    skill = false,
+    speed = false, speed_mult = 1.3,
+    fly = false, fly_speed = 50,
+    esp = false, esp_dist = 200,
+    killer_esp = false,
+    bright = false,
+    fov_on = false, fov = 90,
+}
+
+local W_KILLER = { "killer", "murderer", "assassin", "butcher", "veil" }
+local W_ATTACK = { "attack", "swing", "hit", "slash", "lunge", "stab", "strike", "throw" }
+local W_SKILL = { "skillcheck", "skill", "qte" }
+local W_NEEDLE = { "needle", "pointer", "indicator", "cursor", "arrow", "hand", "marker" }
+local W_ZONE = { "success", "zone", "good", "target", "perfect", "great", "area" }
+local W_DROPPED = { "dropped", "fallen", "used", "broken" }
+local KINDS = { pallet = { "pallet" }, gen = { "generator" } }
+
+-- =====================================================================
+-- UTIL
+-- =====================================================================
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+local errs = {}
+local function safe(name, fn, ...)
+    local ok, err = pcall(fn, ...)
+    if not ok and not errs[name] then errs[name] = true warn("[VD] " .. name .. ": " .. tostring(err)) end
+end
+
+local nc = {}
+local function norm(s)
+    s = tostring(s)
+    local r = nc[s]
+    if not r then
+        r = string.lower(s):gsub("[%s_%-]", "")
+        nc[s] = r
+    end
+    return r
+end
+local function has(s, list)
+    s = norm(s)
+    for _, w in ipairs(list) do if s:find(w, 1, true) then return true end end
+    return false
+end
+local function rootOf(ch) return ch and ch:FindFirstChild("HumanoidRootPart") end
+
+local function isKiller(p)
+    local t = p.Team
+    if t and has(t.Name, W_KILLER) then return true end
+    local r = p:GetAttribute("Role") or p:GetAttribute("Team")
+    return typeof(r) == "string" and has(r, W_KILLER)
+end
+
+local function animNames(char)
+    local out = {}
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local an = hum and hum:FindFirstChildOfClass("Animator")
+    if an then
+        for _, t in ipairs(an:GetPlayingAnimationTracks()) do out[#out + 1] = t.Name end
+    end
+    return out
+end
+
+local function tap(name, hold)
+    local ok, kc = pcall(function() return Enum.KeyCode[name] end)
+    if not ok or not kc then return end
+    pcall(function()
+        VIM:SendKeyEvent(true, kc, false, game)
+        task.wait(hold or 0.03)
+        VIM:SendKeyEvent(false, kc, false, game)
+    end)
+end
+
+local function facing(kr, pos)
+    local v = pos - kr.Position
+    local f = Vector3.new(v.X, 0, v.Z)
+    if f.Magnitude < 0.1 then return true end
+    return kr.CFrame.LookVector:Dot(f.Unit) > 0.5
+end
+
+-- =====================================================================
+-- ESTADO + MARCADORES
+-- =====================================================================
+local killer, meKiller = nil, false
+local markers = {}
+
+local function kindOf(inst)
+    if not (inst:IsA("Model") or inst:IsA("BasePart")) then return nil end
+    for kind, words in pairs(KINDS) do
+        if has(inst.Name, words) then return kind end
+    end
+end
+local function partOf(inst)
+    if inst:IsA("BasePart") then return inst end
+    return inst.PrimaryPart or inst:FindFirstChildWhichIsA("BasePart", true)
+end
+local function addMarker(inst)
+    if markers[inst] then return end
+    local kind = kindOf(inst)
+    if not kind then return end
+    local par = inst.Parent
+    if par and par ~= WS and kindOf(par) == kind then return end
+    local part = partOf(inst)
+    if not part then return end
+    markers[inst] = { inst = inst, part = part, kind = kind }
+end
+local function dropMarker(inst)
+    local m = markers[inst]
+    if m then
+        if m.hl then m.hl:Destroy() end
+        markers[inst] = nil
+    end
+end
+task.spawn(function()
+    local n = 0
+    for _, d in ipairs(WS:GetDescendants()) do
+        addMarker(d)
+        n += 1
+        if n % 300 == 0 then task.wait() end
+    end
+end)
+track(WS.DescendantAdded:Connect(addMarker))
+track(WS.DescendantRemoving:Connect(dropMarker))
+
+local function palletFree(m)
+    for k, v in pairs(m.inst:GetAttributes()) do
+        if has(k, W_DROPPED) and (v == true or (type(v) == "number" and v ~= 0)) then return false end
+    end
+    return true
+end
+local function nearest(kind, pos, maxd, filter)
+    local best, bd
+    for _, m in pairs(markers) do
+        if m.kind == kind and m.part.Parent and (not filter or filter(m)) then
+            local d = (m.part.Position - pos).Magnitude
+            if d <= maxd and (not bd or d < bd) then best, bd = m, d end
+        end
+    end
+    return best
+end
+local function firePrompt(m)
+    if not fireproximityprompt then return false end
+    local p = m.prompt
+    if not (p and p.Parent) then
+        p = m.inst:FindFirstChildWhichIsA("ProximityPrompt", true)
+        m.prompt = p
+    end
+    if not p or not p.Enabled then return false end
+    pcall(fireproximityprompt, p)
+    return true
+end
+
+-- =====================================================================
+-- FUNCOES
+-- =====================================================================
+local cd = { parry = 0, pallet = 0 }
+
+local function parryStep(root, kr, kd, now)
+    if not cfg.parry or meKiller or not kd or kd > cfg.parry_dist or now < cd.parry then return end
+    if not facing(kr, root.Position) then return end
+    if not has(table.concat(animNames(killer.Character), " "), W_ATTACK) then return end
+    cd.parry = now + 1
+    task.spawn(tap, cfg.parry_key)
+end
+
+local function palletStep(root, kr, now)
+    if not cfg.pallet or meKiller or not kr or now < cd.pallet then return end
+    local m = nearest("pallet", root.Position, 30, palletFree)
+    if not m then return end
+    if (kr.Position - m.part.Position).Magnitude > cfg.pallet_dist then return end
+    if not facing(kr, m.part.Position) then return end
+    cd.pallet = now + 2.5
+    if not firePrompt(m) then task.spawn(tap, cfg.pallet_key) end
+end
+
+-- Skillcheck
+local function visChain(o)
+    local cur = o
+    while cur and not cur:IsA("PlayerGui") do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+local skillRoot, lastScan, pressing, needle, zone = nil, 0, false, nil, nil
+local myGui
+local function findIn(root, words)
+    for _, d in ipairs(root:GetDescendants()) do
+        if d:IsA("GuiObject") and has(d.Name, words) then return d end
+    end
+end
+local function findSkill()
+    if skillRoot and skillRoot.Parent and visChain(skillRoot) then return skillRoot end
+    skillRoot, needle, zone = nil, nil, nil
+    if os.clock() - lastScan < 0.5 then return nil end
+    lastScan = os.clock()
+    local pg = lp:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    for _, d in ipairs(pg:GetDescendants()) do
+        if d:IsA("GuiObject") and has(d.Name, W_SKILL) and not (myGui and d:IsDescendantOf(myGui)) and visChain(d) then
+            skillRoot = d
+            return d
+        end
+    end
+end
+local function pressSkill(root)
+    pcall(function()
+        for _, d in ipairs(root:GetDescendants()) do
+            if (d:IsA("TextButton") or d:IsA("ImageButton")) and getconnections then
+                for _, ev in ipairs({ "MouseButton1Click", "Activated", "MouseButton1Down" }) do
+                    for _, c in ipairs(getconnections(d[ev])) do c:Fire() end
+                end
+            end
+        end
+    end)
+    tap("Space", 0.02)
+end
+local function skillStep()
+    if not cfg.skill or pressing then return end
+    local root = findSkill()
+    if not root then return end
+    if not (needle and needle.Parent) then needle = findIn(root, W_NEEDLE) end
+    if not (zone and zone.Parent) then zone = findIn(root, W_ZONE) end
+    if not needle or not zone then return end
+    local hit
+    if needle.Rotation ~= 0 or zone.Rotation ~= 0 then
+        local n = (needle.Rotation % 360 + 360) % 360
+        local z = (zone.Rotation % 360 + 360) % 360
+        hit = math.abs(((n - z + 180) % 360) - 180) <= 4
+    else
+        local nc2 = needle.AbsolutePosition + needle.AbsoluteSize / 2
+        local zs = zone.AbsoluteSize
+        local zc = zone.AbsolutePosition + zs / 2
+        hit = math.abs(nc2.X - zc.X) <= zs.X * 0.2 and math.abs(nc2.Y - zc.Y) <= zs.Y * 0.2
+    end
+    if hit then
+        pressing = true
+        task.spawn(pressSkill, root)
+        task.delay(0.7, function() pressing = false end)
+    end
+end
+
+-- Speed
+local baseWS, setWS
+local function speedStep(hum)
+    if cfg.speed then
+        if hum.WalkSpeed ~= setWS then baseWS = hum.WalkSpeed end
+        setWS = (baseWS or 16) * cfg.speed_mult
+        hum.WalkSpeed = setWS
+    elseif setWS then
+        hum.WalkSpeed = baseWS or 16
+        setWS = nil
+    end
+end
+
+-- Fly
+local flyBV
+local function flyStep(root, hum)
+    if cfg.fly and root and hum then
+        if not flyBV or not flyBV.Parent then
+            flyBV = Instance.new("BodyVelocity")
+            flyBV.MaxForce = Vector3.new(1e6, 1e6, 1e6)
+            flyBV.Velocity = Vector3.zero
+            flyBV.Parent = root
+        end
+        local cam = WS.CurrentCamera
+        local rel = cam.CFrame:VectorToObjectSpace(hum.MoveDirection)
+        local vel = cam.CFrame.RightVector * rel.X + cam.CFrame.LookVector * -rel.Z
+        if hum.Jump then vel += Vector3.new(0, 1, 0) end
+        flyBV.Velocity = vel.Magnitude > 0.05 and vel.Unit * cfg.fly_speed or Vector3.zero
+    elseif flyBV then
+        flyBV:Destroy()
+        flyBV = nil
+    end
+end
+
+-- ESP
+local killerHl
+local function espStep()
+    local cam = WS.CurrentCamera
+    for _, m in pairs(markers) do
+        local on = cfg.esp and m.part.Parent and (m.part.Position - cam.CFrame.Position).Magnitude <= cfg.esp_dist
+        if on then
+            if not m.hl then
+                m.hl = Instance.new("Highlight")
+                m.hl.FillTransparency = 0.65
+                m.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                m.hl.Parent = myGui
+            end
+            local c = m.kind == "gen" and Color3.fromRGB(80, 220, 255) or Color3.fromRGB(255, 220, 80)
+            m.hl.Adornee, m.hl.FillColor, m.hl.OutlineColor, m.hl.Enabled = m.inst, c, c, true
+        elseif m.hl then
+            m.hl.Enabled = false
+        end
+    end
+    local ch = cfg.killer_esp and killer and killer.Character
+    if ch then
+        if not killerHl then
+            killerHl = Instance.new("Highlight")
+            killerHl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+            killerHl.FillColor = Color3.fromRGB(255, 60, 60)
+            killerHl.OutlineColor = Color3.fromRGB(255, 60, 60)
+            killerHl.FillTransparency = 0.55
+            killerHl.Parent = myGui
+        end
+        killerHl.Adornee, killerHl.Enabled = ch, true
+    elseif killerHl then
+        killerHl.Enabled = false
+    end
+end
+
+-- Fullbright / FOV
+local lightOrig, fovOrig = nil, WS.CurrentCamera.FieldOfView
+local function worldStep()
+    if cfg.bright then
+        if not lightOrig then
+            lightOrig = { Lighting.Ambient, Lighting.OutdoorAmbient, Lighting.Brightness }
+        end
+        Lighting.Ambient = Color3.new(1, 1, 1)
+        Lighting.OutdoorAmbient = Color3.new(1, 1, 1)
+        Lighting.Brightness = 2
+    elseif lightOrig then
+        Lighting.Ambient, Lighting.OutdoorAmbient, Lighting.Brightness = lightOrig[1], lightOrig[2], lightOrig[3]
+        lightOrig = nil
+    end
+    if cfg.fov_on then
+        WS.CurrentCamera.FieldOfView = cfg.fov
+    end
+end
+
+-- =====================================================================
+-- LOOP
+-- =====================================================================
+local acc, acc2 = 0, 0
+track(RunService.Heartbeat:Connect(function(dt)
+    local now = os.clock()
+    local ch = lp.Character
+    local root = rootOf(ch)
+    local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+    local kr = killer and rootOf(killer.Character)
+    local kd = (kr and root) and (kr.Position - root.Position).Magnitude or nil
+
+    if root then
+        safe("parry", parryStep, root, kr, kd, now)
+        safe("pallet", palletStep, root, kr, now)
+        safe("fly", flyStep, root, hum)
+    end
+    if hum then safe("speed", speedStep, hum) end
+    safe("skill", skillStep)
+
+    acc += dt
+    if acc >= 0.25 then
+        acc = 0
+        meKiller = isKiller(lp)
+        killer = nil
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= lp and p.Character and isKiller(p) then killer = p break end
+        end
+    end
+    acc2 += dt
+    if acc2 >= 0.4 then
+        acc2 = 0
+        safe("esp", espStep)
+    end
+    safe("world", worldStep)
+end))
+
+-- =====================================================================
+-- INTERFACE SIMPLES
+-- =====================================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "VDLite"
+gui.ResetOnSpawn = false
+gui.DisplayOrder = 999
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+
+local parented = false
+pcall(function()
+    gui.Parent = lp:WaitForChild("PlayerGui", 10)
+    parented = gui.Parent ~= nil
+end)
+if not parented then
+    pcall(function()
+        gui.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+        parented = gui.Parent ~= nil
+    end)
+end
+myGui = gui
+
+local BG, BTN = Color3.fromRGB(18, 18, 24), Color3.fromRGB(40, 38, 54)
+local ACC, TXT = Color3.fromRGB(139, 92, 246), Color3.fromRGB(235, 230, 250)
+
+local function new(class, props, parent)
+    local o = Instance.new(class)
+    for k, v in pairs(props) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+
+local okUI, errUI = pcall(function()
+    local win = new("Frame", {
+        Name = "Win", Size = UDim2.fromOffset(250, 320),
+        Position = UDim2.new(0.5, -125, 0.5, -160),
+        BackgroundColor3 = BG, BorderSizePixel = 0, Active = true,
+    }, gui)
+    new("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
+    new("UIStroke", { Color = ACC, Thickness = 1 }, win)
+
+    local title = new("TextLabel", {
+        Size = UDim2.new(1, -70, 0, 30), Position = UDim2.fromOffset(10, 0),
+        BackgroundTransparency = 1, Text = "VD HUB LITE", TextColor3 = TXT,
+        Font = Enum.Font.GothamBold, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left,
+    }, win)
+
+    local minBtn = new("TextButton", {
+        Size = UDim2.fromOffset(28, 24), Position = UDim2.new(1, -62, 0, 3),
+        BackgroundColor3 = BTN, Text = "-", TextColor3 = TXT,
+        Font = Enum.Font.GothamBold, TextSize = 16, BorderSizePixel = 0,
+    }, win)
+    new("UICorner", { CornerRadius = UDim.new(0, 5) }, minBtn)
+    local xBtn = new("TextButton", {
+        Size = UDim2.fromOffset(28, 24), Position = UDim2.new(1, -31, 0, 3),
+        BackgroundColor3 = Color3.fromRGB(120, 40, 50), Text = "x", TextColor3 = TXT,
+        Font = Enum.Font.GothamBold, TextSize = 14, BorderSizePixel = 0,
+    }, win)
+    new("UICorner", { CornerRadius = UDim.new(0, 5) }, xBtn)
+
+    local list = new("ScrollingFrame", {
+        Size = UDim2.new(1, -12, 1, -38), Position = UDim2.fromOffset(6, 33),
+        BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3,
+        ScrollBarImageColor3 = ACC, CanvasSize = UDim2.new(0, 0, 0, 0),
+    }, win)
+    local layout = new("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list)
+    layout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
+        list.CanvasSize = UDim2.new(0, 0, 0, layout.AbsoluteContentSize.Y + 6)
+    end)
+
+    local order = 0
+    local function nextOrder() order += 1 return order end
+
+    local function section(text)
+        new("TextLabel", {
+            Size = UDim2.new(1, -6, 0, 20), BackgroundTransparency = 1, Text = text,
+            TextColor3 = ACC, Font = Enum.Font.GothamBold, TextSize = 11,
+            TextXAlignment = Enum.TextXAlignment.Left, LayoutOrder = nextOrder(),
+        }, list)
+    end
+
+    local function toggle(text, key, cb)
+        local b = new("TextButton", {
+            Size = UDim2.new(1, -6, 0, 28), BackgroundColor3 = BTN, BorderSizePixel = 0,
+            TextColor3 = TXT, Font = Enum.Font.GothamMedium, TextSize = 12,
+            LayoutOrder = nextOrder(), Text = "",
+        }, list)
+        new("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
+        local function refresh()
+            b.Text = text .. ":  " .. (cfg[key] and "ON" or "OFF")
+            b.BackgroundColor3 = cfg[key] and ACC or BTN
+        end
+        refresh()
+        b.MouseButton1Click:Connect(function()
+            cfg[key] = not cfg[key]
+            refresh()
+            if cb then pcall(cb, cfg[key]) end
+        end)
+    end
+
+    local function stepper(text, key, step, min, max)
+        local f = new("Frame", {
+            Size = UDim2.new(1, -6, 0, 28), BackgroundColor3 = BTN, BorderSizePixel = 0,
+            LayoutOrder = nextOrder(),
+        }, list)
+        new("UICorner", { CornerRadius = UDim.new(0, 5) }, f)
+        local lbl = new("TextLabel", {
+            Size = UDim2.new(1, -66, 1, 0), Position = UDim2.fromOffset(8, 0),
+            BackgroundTransparency = 1, TextColor3 = TXT, Font = Enum.Font.Gotham,
+            TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, Text = "",
+        }, f)
+        local function refresh() lbl.Text = text .. ": " .. string.format("%g", cfg[key]) end
+        refresh()
+        local function btn(txt, x, d)
+            local b = new("TextButton", {
+                Size = UDim2.fromOffset(26, 22), Position = UDim2.new(1, x, 0.5, -11),
+                BackgroundColor3 = Color3.fromRGB(60, 56, 80), Text = txt, TextColor3 = TXT,
+                Font = Enum.Font.GothamBold, TextSize = 14, BorderSizePixel = 0,
+            }, f)
+            new("UICorner", { CornerRadius = UDim.new(0, 4) }, b)
+            b.MouseButton1Click:Connect(function()
+                cfg[key] = math.clamp(math.floor((cfg[key] + d * step) / step + 0.5) * step, min, max)
+                refresh()
+            end)
+        end
+        btn("-", -60, -1)
+        btn("+", -31, 1)
+    end
+
+    section("AUTO")
+    toggle("Auto Parry", "parry")
+    stepper("Distancia parry", "parry_dist", 1, 3, 30)
+    toggle("Auto Pallet", "pallet")
+    stepper("Distancia pallet", "pallet_dist", 1, 4, 30)
+    toggle("Auto Skillcheck", "skill")
+    section("MOVIMENTO")
+    toggle("Speed", "speed")
+    stepper("Multiplicador", "speed_mult", 0.1, 1, 3)
+    toggle("Fly", "fly")
+    stepper("Fly speed", "fly_speed", 5, 10, 150)
+    section("VISUAL")
+    toggle("ESP gerador/pallet", "esp", function(on)
+        if not on then
+            for _, m in pairs(markers) do if m.hl then m.hl.Enabled = false end end
+        end
+    end)
+    stepper("ESP distancia", "esp_dist", 20, 20, 500)
+    toggle("ESP killer", "killer_esp")
+    toggle("Fullbright", "bright")
+    toggle("FOV", "fov_on", function(on)
+        if not on then WS.CurrentCamera.FieldOfView = fovOrig end
+    end)
+    stepper("FOV valor", "fov", 5, 40, 120)
+
+    -- botao flutuante
+    local open = new("TextButton", {
+        Name = "Open", Size = UDim2.fromOffset(44, 44), Position = UDim2.fromOffset(12, 80),
+        BackgroundColor3 = BG, Text = "VD", TextColor3 = ACC,
+        Font = Enum.Font.GothamBlack, TextSize = 14, BorderSizePixel = 0, Visible = false,
+    }, gui)
+    new("UICorner", { CornerRadius = UDim.new(0, 22) }, open)
+    new("UIStroke", { Color = ACC, Thickness = 1.5 }, open)
+    open.MouseButton1Click:Connect(function() win.Visible = true open.Visible = false end)
+    minBtn.MouseButton1Click:Connect(function() win.Visible = false open.Visible = true end)
+
+    -- arrastar pela barra de titulo
+    local dragging, ds, sp = false, nil, nil
+    title.Active = true
+    local function startDrag(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging, ds, sp = true, i.Position, win.Position
+        end
+    end
+    title.InputBegan:Connect(startDrag)
+    win.InputBegan:Connect(function(i)
+        if i.Position.Y - win.AbsolutePosition.Y < 32 then startDrag(i) end
+    end)
+    track(UIS.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseMovement) then
+            local d = i.Position - ds
+            win.Position = UDim2.new(sp.X.Scale, sp.X.Offset + d.X, sp.Y.Scale, sp.Y.Offset + d.Y)
+        end
+    end))
+    track(UIS.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.Touch or i.UserInputType == Enum.UserInputType.MouseButton1 then
+            dragging = false
+        end
+    end))
+
+    xBtn.MouseButton1Click:Connect(function()
+        if env.VDLiteCleanup then env.VDLiteCleanup() end
+    end)
+end)
+
+if not okUI then
+    warn("[VD] erro na interface: " .. tostring(errUI))
+    notify("Erro na interface (veja o console)")
+else
+    notify(parented and "Carregado! Botao VD = abrir/fechar" or "Carregado, mas sem parent (veja o console)")
+end
+
+-- =====================================================================
+-- LIMPEZA
+-- =====================================================================
+env.VDLiteCleanup = function()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    conns = {}
+    if flyBV then pcall(function() flyBV:Destroy() end) end
+    local hum = lp.Character and lp.Character:FindFirstChildOfClass("Humanoid")
+    if hum and setWS then hum.WalkSpeed = baseWS or 16 end
+    if lightOrig then
+        Lighting.Ambient, Lighting.OutdoorAmbient, Lighting.Brightness = lightOrig[1], lightOrig[2], lightOrig[3]
+    end
+    pcall(function() WS.CurrentCamera.FieldOfView = fovOrig end)
+    pcall(function() gui:Destroy() end)
+    env.VDLiteCleanup = nil
+end
